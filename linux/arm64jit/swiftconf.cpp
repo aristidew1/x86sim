@@ -35,6 +35,21 @@ constexpr u32 kExpect[] = {
     0x8b17011b, 0xb9800369, 0x340000c9, 0x927ff928, 0x8b080368, 0x3607fea9, 0xf9400108, 0x17fffff3,
     0xd2800008, 0xeb15011f, 0x54fffe41, 0x91001368,
 };
+// iOS 26.x libswiftCore (23F77): the same walk with other registers and stack slots (protocol x28, descriptor x25,
+// section cursor [sp+0x70], end of the list [sp+0x60], queried metadata [sp+0xa8]) and no section count on the stack:
+// the list is the snapshot of the conformance array whose address the walk's setup loads ("adrp x9; add x9, x9, #imm"
+// at kNextSection-0x30; snapshot pointer at +8 -> {u64 count, {begin, end}...}). kStep = +0x34, kMatch = +0x64.
+constexpr u32 kExpect26[] = {
+    0xf9403be8, 0x91004108, 0xf94033e9, 0xeb09011f, 0x54000c60, 0xa9405117, 0xf9003be8, 0x14000004,
+    0xeb1c011f, 0x54000200, 0x910012f7, 0xeb1402ff, 0x54fffe80, 0xb98002e8, 0x8b170119, 0xb9800329,
+    0x340000c9, 0x927ff928, 0x8b080328, 0x3607fea9, 0xf9400108, 0x17fffff3, 0xd2800008, 0xeb1c011f,
+    0x54fffe41, 0x91001328,
+};
+bool g_v26 = false;
+u64 g_conf_array = 0;  // 26.x: the conformance array (its snapshot pointer at +8)
+// the walk's registers and stack slots (27.x / 26.x)
+u32 kCurSlot = 0x88, kLastSlot = 0x70, kMetaSlot = 0xb0;
+int kWantReg = 21, kDescReg = 27;
 int g_state = -1;  // -1 unchecked, 0 off, 1 on
 const bool g_verify = getenv("X86SIM_A64_SWIFT_CONF_VERIFY") != nullptr;
 u64 kMatched[3] = {0, 0, 0};  // the guest's "mov x8, #0" right after a successful type check (verify mode)
@@ -44,12 +59,31 @@ bool enabled() {
         const char *e = getenv("X86SIM_A64_SWIFT_CONF_NATIVE");
         if (e && atoi(e) == 0) return false;
         kNextSection = swift_text_find(kExpect, nullptr, sizeof kExpect / 4);
+        if (!kNextSection && (kNextSection = swift_text_find(kExpect26, nullptr, sizeof kExpect26 / 4))) {
+            // the array's address: "adrp x9, page; add x9, x9, #imm" before the walk
+            const u64 at = kNextSection - 0x30;
+            const u32 adrp = swift_text_word(at), add = swift_text_word(at + 4);
+            if ((adrp & 0x9f00001fu) != 0x90000009u || (add & 0xffc003ffu) != 0x91000129u) {
+                logf("swift conformance step (26.x): array address not found at %#llx; not used", (unsigned long long)at);
+                return false;
+            }
+            const s64 pages = (s64)((((u64)(adrp >> 5) & 0x7ffff) << 2) | ((adrp >> 29) & 3)) << 43 >> 43;
+            g_conf_array = (at & ~0xfffull) + (u64)(pages << 12) + ((add >> 10) & 0xfff);
+            g_v26 = true;
+            kCurSlot = 0x70, kLastSlot = 0x60, kMetaSlot = 0xa8, kWantReg = 28, kDescReg = 25;
+            kStep = kNextSection + 0x34;
+            kMatch = kNextSection + 0x64;
+            if (getenv("X86SIM_A64_STATS"))
+                logf("swift conformance step: 26.x walk at %#llx, conformance array %#llx", (unsigned long long)kNextSection,
+                     (unsigned long long)g_conf_array);
+        } else if (kNextSection) {
+            kStep = kNextSection + 0x3c;
+            kMatch = kNextSection + 0x6c;
+        }
         if (!kNextSection) { logf("swift conformance step: code not found in libswiftCore; not used"); return false; }
-        kStep = kNextSection + 0x3c;
-        kMatch = kNextSection + 0x6c;
         const u32 beq = swift_text_word(kNextSection + 0x10);  // b.eq kDone
         kDone = kNextSection + 0x10 + (u64)((s64)((s32)(beq << 8) >> 13) * 4);
-        if (g_verify) {  // 27.2: +0xf0 / +0x18c / +0x20c, each "mov x8, #0"
+        if (g_verify && !g_v26) {  // 27.2: +0xf0 / +0x18c / +0x20c, each "mov x8, #0"
             const u64 off[3] = {0xf0, 0x18c, 0x20c};
             for (int i = 0; i < 3; i++)
                 if (swift_text_word(kNextSection + off[i]) == 0xd2800008u) kMatched[i] = kNextSection + off[i];
@@ -256,10 +290,20 @@ void swiftconf_verify(GuestThread &t) {
 void swiftconf_step(GuestThread &t) {
     t_would_skip = 0;
     u64 rec = t.x(23), end = t.x(20);
-    const u64 want = t.x(21), sp = t.sp();
-    const u64 last = *(const u64 *)(sp + 0x70), count = *(const u64 *)(sp + 0x38);
-    const u64 base = last - 16 * count;
-    u64 entry = *(const u64 *)(sp + 0x88);
+    const u64 want = t.x(kWantReg), sp = t.sp();
+    const u64 last = *(const u64 *)(sp + kLastSlot);
+    u64 count, base;
+    if (!g_v26) {
+        count = *(const u64 *)(sp + 0x38);
+        base = last - 16 * count;
+    } else {
+        // the snapshot the walk reads, if it is still the array's current one (else no index: the plain walk)
+        const u64 snap = *(const u64 *)(g_conf_array + 8);
+        count = snap ? *(const u64 *)snap : 0;
+        base = snap + 8;
+        if (!snap || base + 16 * count != last) count = 0, base = last;
+    }
+    u64 entry = *(const u64 *)(sp + kCurSlot);
     if (g_dbg && (++g_calls & 0x3fff) == 0)
         logf("swiftconf: %llu calls, %llu skipped, %llu indexed, %llu builds, %llu no index, %llu mismatched (count %llu base %#llx)",
              (unsigned long long)g_calls.load(), (unsigned long long)g_skipped.load(), (unsigned long long)g_hits.load(), (unsigned long long)g_builds.load(),
@@ -278,7 +322,7 @@ void swiftconf_step(GuestThread &t) {
             const auto *v = it == ix->by_proto.end() ? nullptr : &it->second;
             auto at = v ? std::lower_bound(v->begin(), v->end(), from) : decltype(v->begin()){};
             if (v && !getenv_off_filter()) {
-                const Query q = make_query(*(const u64 *)(sp + 0xb0));
+                const Query q = make_query(*(const u64 *)(sp + kMetaSlot));
                 for (; at != v->end(); ++at) {
                     u64 d;
                     s64 pv;
@@ -289,7 +333,7 @@ void swiftconf_step(GuestThread &t) {
                 }
             }
             if (!v || at == v->end()) {  // no further match: as the walk ends
-                *(u64 *)(sp + 0x88) = last - 16;
+                *(u64 *)(sp + kCurSlot) = last - 16;
                 t.set_x(8, last);
                 t.set_x(9, last);
                 t.jit->SetPC(kDone);
@@ -297,7 +341,7 @@ void swiftconf_step(GuestThread &t) {
             }
             if (at->first != si) {
                 entry = base + 16 * at->first;
-                *(u64 *)(sp + 0x88) = entry;
+                *(u64 *)(sp + kCurSlot) = entry;
                 end = ix->ends[at->first];
                 t.set_x(20, end);
             }
@@ -311,7 +355,7 @@ void swiftconf_step(GuestThread &t) {
             const u64 proto = record_protocol(rec, desc, pv);
             if (proto == want) {
                 t.set_x(23, rec);
-                t.set_x(27, desc);
+                t.set_x(kDescReg, desc);
                 t.set_x(9, (u64)pv);
                 t.set_x(8, proto);
                 t.jit->SetPC(kMatch);
@@ -319,14 +363,14 @@ void swiftconf_step(GuestThread &t) {
             }
         }
         // kNextSection: next section entry {begin, end}
-        const u64 sec = *(const u64 *)(sp + 0x88) + 16;
+        const u64 sec = *(const u64 *)(sp + kCurSlot) + 16;
         if (sec == last) {
             t.set_x(8, sec);
             t.set_x(9, last);
             t.jit->SetPC(kDone);
             return;
         }
-        *(u64 *)(sp + 0x88) = sec;
+        *(u64 *)(sp + kCurSlot) = sec;
         rec = *(const u64 *)sec;
         end = *(const u64 *)(sec + 8);
         t.set_x(20, end);

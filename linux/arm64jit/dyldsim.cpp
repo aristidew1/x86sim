@@ -1,4 +1,5 @@
-// Speed 6: native shortcuts inside dyld_sim (iOS 27.x), applied after dyld_sim is mapped, before it runs.
+// Speed 6: native shortcuts inside dyld_sim (iOS 27.x; iOS 26.x: the loaded-image scans and some_image_overridden, see
+// kLoopA26), applied after dyld_sim is mapped, before it runs.
 //
 // JustInTimeLoader::matchesPath(state, path) is how dyld finds an already-loaded image for dlopen and friends: for
 // each of the ~900 loaded images it compares the path, then (dylibs) the install name. To get the install name it
@@ -72,6 +73,15 @@ constexpr uint32_t kLoopA[] = {0xb9404328u, 0x6b1b011fu, 0x54000141u, 0xf8408757
                                0u, 0x35000320u, 0xf100239cu, 0x54000300u, 0x17fffff5u};
 constexpr uint32_t kLoopB[] = {0xb9402348u, 0x6b1c011fu, 0x540002e1u, 0xf9400377u, 0xf9401e81u, 0xaa1703e0u, 0xaa1303e2u,
                                0u, 0x340001a0u};
+// iOS 26.x dyld_sim (23F77): the same two scans with no vector generation check (26.x has no
+// vectorIteratorInvalidated) and other registers; the loop head is the loader load itself. A26 (loadDependents block):
+// head "ldr x23, [x25], #8" .. "b head"; B26 (getLoader block): head "ldr x23, [x26]" .. "cbz w0, next", next (head+0x48)
+// "add x26, x26, #8; subs x27, x27, #8; b.ne head".
+constexpr uint32_t kLoopA26[] = {0xf8408737u, 0xf9401a61u, 0xaa1703e0u, 0xaa1503e2u, 0u, 0x350002e0u, 0xf100235au, 0x540002c0u,
+                                 0x17fffff8u};
+constexpr uint32_t kLoopB26[] = {0xf9400357u, 0xf9401e81u, 0xaa1703e0u, 0xaa1303e2u, 0u, 0x340001a0u};
+constexpr uint32_t kLoopB26Next[] = {0x9100235au, 0xf100237bu, 0x54fffd81u};
+bool g_loop26 = false;  // g_loop_a / g_loop_b are the 26.x loops
 u64 g_loop_a = 0, g_loop_b = 0;
 constexpr uint32_t kJitLoaderMagic = 0x6c347964u;  // 'l4yd'
 
@@ -417,11 +427,51 @@ void dyld_find_step(GuestThread &t) {
     }
 }
 
+// iOS 26.x. A26: x25 cursor (the head's load post-increments it), x26 bytes left, x21 path, x19 block (state at +0x30);
+// found -> head+0x70 (cbnz x23 ...), end -> head+0x74. B26: x26 cursor, x27 bytes left, x19 path, x20 block (state at
+// +0x38); found -> head+0x18, end -> head+0x54. A loader the guest must do itself: the head's load is done here and the
+// guest goes on at head+4 (the head itself reads as the svc).
+static void dyld_scan_step26(GuestThread &t, bool b) {
+    const u64 head = b ? g_loop_b : g_loop_a;
+    const char *path = (const char *)t.x(b ? 19 : 21);
+    const u64 state = *(const u64 *)(t.x(b ? 20 : 19) + (b ? 0x38 : 0x30));
+    const size_t plen = strlen(path);
+    const u64 ph = g_ld_cache ? str_hash(path, plen) : 0;
+    const int rc = b ? 26 : 25, rn = b ? 27 : 26;
+    u64 cur = t.x(rc), left = t.x(rn);
+    std::lock_guard<std::mutex> lk(g_ld_mu);
+    for (;;) {
+        const u64 ld = *(const u64 *)cur;
+        const int m = matches(ld, path, plen, ph);
+        t.set_x(23, ld);
+        if (m < 0) {
+            t.set_x(rc, b ? cur : cur + 8), t.set_x(rn, left);
+            t.jit->SetPC(head + 4);
+            return;
+        }
+        if (m) {
+            t.set_x(0, 1), t.set_x(1, state), t.set_x(2, (u64)path);
+            t.set_x(rc, b ? cur : cur + 8), t.set_x(rn, left);
+            t.jit->SetPC(head + (b ? 0x18 : 0x70));
+            return;
+        }
+        cur += 8;
+        left -= 8;
+        if (!left) {
+            t.set_x(0, 0), t.set_x(1, state), t.set_x(2, (u64)path);
+            t.set_x(rc, cur), t.set_x(rn, 0);
+            t.jit->SetPC(head + (b ? 0x54 : 0x74));
+            return;
+        }
+    }
+}
+
 // loop A: x25 state (vector at +0x28, generation +0x40), x26 cursor, w27 generation, x28 bytes left, x21 path,
 // x19 block (state at +0x38). found -> head+0x84 (cbnz x23 ...), end -> head+0x88, invalidated -> head+0x30.
 // loop B: x26 vector (generation +0x20), x27 cursor, w28 generation, x22 bytes left, x19 path, x20 block.
 // found -> head+0x24, end -> head+0x6c, invalidated -> head+0x64; the guest's iteration starts at head+0xc.
 void dyld_scan_step(GuestThread &t, bool b) {
+    if (g_loop26) return dyld_scan_step26(t, b);
     const u64 head = b ? g_loop_b : g_loop_a;
     const u64 vec = t.x(b ? 26 : 25);
     const uint32_t gen = (uint32_t)t.x(b ? 28 : 27);
@@ -495,6 +545,12 @@ void dyld_sim_patches(u64 slide) {
     if (const char *e = getenv("X86SIM_A64_DYLD_SCAN"); !e || atoi(e) != 0) {
         g_loop_a = find_loop(slide, kLoopA, sizeof kLoopA / 4);
         g_loop_b = find_loop(slide, kLoopB, sizeof kLoopB / 4);
+        if (!g_loop_a && !g_loop_b) {
+            const u64 a = find_loop(slide, kLoopA26, sizeof kLoopA26 / 4);
+            u64 b = find_loop(slide, kLoopB26, sizeof kLoopB26 / 4);
+            if (b && memcmp((const void *)(b + 0x48), kLoopB26Next, sizeof kLoopB26Next)) b = 0;
+            if (a || b) g_loop_a = a, g_loop_b = b, g_loop26 = true;
+        }
         if (!g_loop_a || !g_loop_b) logf("dyld_sim loader scan: loops not found (%#llx %#llx)", (unsigned long long)g_loop_a, (unsigned long long)g_loop_b);
     }
     if (const char *e = getenv("X86SIM_A64_DYLD_FIND"); !e || atoi(e) != 0) {
