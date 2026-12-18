@@ -1653,6 +1653,59 @@ pub fn train(t: &Training, data: &Value) -> Result<Option<Trained>> {
     Ok(Some(Trained { log, archives }))
 }
 
+/// Xcode's appshortcutstringsprocessor arguments (Swift Build's ValidateAppShortcutStringsMetadata): the problems of
+/// the App Shortcut phrase catalogs (--source-file AppShortcuts.xcstrings) against the extracted metadata
+/// (--input-data-path), as the tool's diagnostics (the JSON objects Swift Build reads from its output: key,
+/// languageCode, line, message, path, status). Each translation of a phrase of the app's App Shortcuts names ${applicationName} and, besides it,
+/// only AppEntity or AppEnum parameters of the shortcut's intent. Entries no shortcut uses are not checked; plural or
+/// device variations are not reproduced (an error: the caller keeps sweetpad's verdict)
+pub fn check_shortcut_strings(args: &[String]) -> Result<Vec<Value>> {
+    if args.iter().any(|a| a == "--disable") {
+        return Ok(vec![]);
+    }
+    let opt = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
+    let metadata = PathBuf::from(opt("--input-data-path").context("no --input-data-path")?);
+    let Ok(b) = std::fs::read(metadata.join("extract.actionsdata")) else { return Ok(vec![]) };
+    let data: Value = serde_json::from_slice(&b).with_context(|| metadata.join("extract.actionsdata").display().to_string())?;
+    // each phrase key: the parameters it may name
+    let mut allowed: Vec<(String, Vec<String>)> = vec![];
+    for sc in data["autoShortcuts"].as_array().into_iter().flatten() {
+        let act = &data["actions"][st(sc, "actionIdentifier")];
+        let names: Vec<String> = act["parameters"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p["valueType"].get("entity").is_some() || p["valueType"].get("linkEnumeration").is_some())
+            .map(|p| st(p, "name").to_string())
+            .collect();
+        for ph in sc["phraseTemplates"].as_array().into_iter().flatten() {
+            allowed.push((st(ph, "key").to_string(), names.clone()));
+        }
+    }
+    let slot = regex_lite::Regex::new(r"\$\{([^}]*)\}").unwrap();
+    let mut problems = vec![];
+    let diag = |src: &Path, key: &str, locale: &str, message: String| json!({"key": key, "languageCode": locale, "line": 1, "message": message, "path": src.display().to_string(), "status": "error"});
+    for src in args.windows(2).filter(|w| w[0] == "--source-file" && w[1].ends_with(".xcstrings")).map(|w| PathBuf::from(&w[1])) {
+        let cat: Value = serde_json::from_slice(&std::fs::read(&src).with_context(|| src.display().to_string())?).with_context(|| src.display().to_string())?;
+        for (key, entry) in cat["strings"].as_object().into_iter().flatten() {
+            let Some((_, names)) = allowed.iter().find(|a| &a.0 == key) else { continue };
+            for (locale, l) in entry["localizations"].as_object().into_iter().flatten() {
+                ensure!(l.get("variations").is_none() && l.get("substitutions").is_none(), "{}: {key:?} in {locale}: variations are not reproduced", src.display());
+                let value = st(&l["stringUnit"], "value");
+                if !value.contains("${applicationName}") {
+                    problems.push(diag(&src, key, locale, format!("the {locale} phrase {value:?} does not name ${{applicationName}}")));
+                }
+                for c in slot.captures_iter(value) {
+                    if &c[1] != "applicationName" && !names.iter().any(|n| n == &c[1]) {
+                        problems.push(diag(&src, key, locale, format!("'{}' is not an AppEntity or AppEnum parameter of the shortcut's intent", &c[1])));
+                    }
+                }
+            }
+        }
+    }
+    Ok(problems)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1808,5 +1861,39 @@ mod tests {
             assert_eq!(super::super::files(&out).len(), super::super::files(&golden).len(), "{case}");
             std::fs::remove_dir_all(&out).unwrap();
         }
+    }
+
+    /// appshortcutstringsprocessor's check: an AppEnum parameter may be named (sweetpad's stand-in refused it), a plain
+    /// String parameter may not, and every translation names ${applicationName}
+    #[test]
+    fn shortcut_strings_check() {
+        let dir = std::env::temp_dir().join(format!("x86sim-ascheck-{}", std::process::id()));
+        let meta = dir.join("Metadata.appintents");
+        std::fs::create_dir_all(&meta).unwrap();
+        let data = json!({
+            "actions": {"Open": {"parameters": [
+                {"name": "target", "valueType": {"linkEnumeration": {"identifier": "Target"}}},
+                {"name": "note", "valueType": {"primitive": {"wrapper": {"typeIdentifier": 0}}}}
+            ]}},
+            "autoShortcuts": [{"actionIdentifier": "Open", "phraseTemplates": [{"key": "Open ${target} in ${applicationName}"}, {"key": "Note ${note} in ${applicationName}"}]}]
+        });
+        std::fs::write(meta.join("extract.actionsdata"), data.to_string()).unwrap();
+        let unit = |v: &str| json!({"stringUnit": {"state": "translated", "value": v}});
+        let cat = json!({"sourceLanguage": "en", "strings": {
+            "Open ${target} in ${applicationName}": {"localizations": {"en": unit("Open ${target} in ${applicationName}"), "fr": unit("Ouvrir ${target}")}},
+            "Note ${note} in ${applicationName}": {"localizations": {"en": unit("Note ${note} in ${applicationName}")}},
+            "Unused ${x}": {"localizations": {"en": unit("Unused ${x}")}}
+        }});
+        let xc = dir.join("AppShortcuts.xcstrings");
+        std::fs::write(&xc, cat.to_string()).unwrap();
+        let args: Vec<String> = ["--source-file", xc.to_str().unwrap(), "--input-data-path", meta.to_str().unwrap()].iter().map(|s| s.to_string()).collect();
+        let p = check_shortcut_strings(&args).unwrap();
+        assert_eq!(p.len(), 2, "{p:#?}");
+        let msg = |x: &Value| format!("{} {}", st(x, "languageCode"), st(x, "message"));
+        assert!(p.iter().any(|x| msg(x).starts_with("fr ") && msg(x).contains("does not name ${applicationName}")), "{p:#?}");
+        assert!(p.iter().any(|x| msg(x).contains("'note' is not an AppEntity or AppEnum")), "{p:#?}");
+        assert!(p.iter().all(|x| st(x, "status") == "error" && x["line"] == 1), "{p:#?}");
+        assert!(check_shortcut_strings(&[args.clone(), vec!["--disable".into()]].concat()).unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

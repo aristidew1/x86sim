@@ -188,7 +188,12 @@ Notes per toolchain:
   vary in order between runs (Swift hash order); ours are one of those orders. Training needs Xcode's SiriSSUKitModel
   resources: `x86sim dev setup sdk --xip` keeps them beside the SDK cache, `x86sim ctl xip siri-ssu Xcode.xip` adds
   them to an SDK made before (or `SSU_RESOURCES`). A project whose App Intents the processor refuses builds again
-  without them (`LM_SKIP_METADATA_EXTRACTION=YES`).
+  without them (`LM_SKIP_METADATA_EXTRACTION=YES`). The App Shortcut strings check (`appshortcutstringsprocessor`,
+  ValidateAppShortcutStringsMetadata) is sweetpad's, whose rules refuse a phrase naming an `AppEnum` parameter
+  ("'AppEntity' and 'AppEnum' are the only allowed types"), which Xcode builds: when it reports errors, x86Sim checks
+  the `AppShortcuts.xcstrings` catalog against the metadata itself (each translation names `${applicationName}` and
+  only AppEntity or AppEnum parameters of its intent) and its diagnostics stand instead. A catalog with plural or
+  device variations keeps sweetpad's answer.
 - **Core ML models** (`.mlmodel`, `.mlpackage`): `x86sim tool coremlc` (core `dev/coremlc/`). `compile` runs Core ML's
   own model compiler, the one in the iOS simulator runtime's CoreML.framework (the same code Xcode's coremlc links),
   as a small arm64 program (`host/coremlc`, built on Linux) under the translator in a private Darling prefix, without

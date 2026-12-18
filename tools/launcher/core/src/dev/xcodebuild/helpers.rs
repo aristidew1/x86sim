@@ -39,9 +39,9 @@ pub fn cocoapods_shims() -> Result<PathBuf> {
     tools::ready(Place::Shims("cocoapods"))
 }
 
-/// the Apple tools' dir (codesign, strip, the App Intents processors, intentbuilderc, actool)
+/// the Apple tools' dir (codesign, strip, the App Intents processors and App Shortcut strings check, intentbuilderc, actool)
 fn tool_lines_dir() -> Result<PathBuf> {
-    for n in ["codesign@lines", "strip@lines", "appintentsmetadataprocessor", "appintentsnltrainingprocessor", "intentbuilderc", "actool"] {
+    for n in ["codesign@lines", "strip@lines", "appintentsmetadataprocessor", "appintentsnltrainingprocessor", "appshortcutstringsprocessor", "intentbuilderc", "actool"] {
         shim("apple-tool-lines", n)?;
     }
     Ok(tools::dirs(Place::Shims("apple-tool-lines"))[0].clone())
@@ -1037,6 +1037,46 @@ pub fn metadata_main(argv: Vec<OsString>) -> Result<i32> {
         std::fs::write(&sd, ai::stringsdata(data, at)?)?;
     }
     Ok(0)
+}
+
+/// `x86sim tool appshortcutstringsprocessor` (Swift Build's ValidateAppShortcutStringsMetadata; it reads the tool's
+/// diagnostics, a JSON array, from its output): sweetpad's stand-in (the next one on PATH) reads Metadata.appintents
+/// with its own rules and refuses a phrase that names an AppEnum parameter ("'AppEntity' and 'AppEnum' are the only
+/// allowed types for '<name>'"), which Xcode builds. When it reports errors, x86Sim's own check of the catalog against
+/// the metadata ([`crate::dev::ship::appintents::check_shortcut_strings`]) answers instead; sweetpad's answer stands
+/// when that check cannot be made
+pub fn shortcut_strings_main(argv: Vec<OsString>) -> Result<i32> {
+    use crate::dev::ship::appintents as ai;
+    const TOOL: &str = "appshortcutstringsprocessor";
+    let args = strings(argv);
+    let here = tools::dirs(Place::Shims("apple-tool-lines"))[0].clone();
+    let Some(exe) = real_tool(TOOL, &here) else {
+        eprintln!("{TOOL}: no {TOOL} on PATH after {}", here.display());
+        return Ok(127);
+    };
+    let sp = Command::new(&exe).args(&args).output()?;
+    let replay = || -> Result<i32> {
+        std::io::stdout().write_all(&sp.stdout)?;
+        std::io::stderr().write_all(&sp.stderr)?;
+        Ok(sp.status.code().unwrap_or(1))
+    };
+    let errors = serde_json::from_slice::<Vec<serde_json::Value>>(&sp.stdout).map(|d| d.iter().any(|x| x["status"] == "error"));
+    // sweetpad's answer unless it is diagnostics with an error in them
+    if !errors.is_ok_and(|e| e) {
+        return replay();
+    }
+    match ai::check_shortcut_strings(&args) {
+        Ok(problems) => {
+            // as the tool: its diagnostics, and a failure exit when one is an error
+            let failed = !problems.is_empty();
+            println!("{}", serde_json::Value::Array(problems));
+            Ok(i32::from(failed))
+        }
+        Err(e) => {
+            eprintln!("x86sim: App Shortcut strings left to sweetpad's check: {e:#}");
+            replay()
+        }
+    }
 }
 
 /// `x86sim tool appintentsnltrainingprocessor`: Apple's App Shortcuts training as Swift Build runs it, on x86Sim's own
