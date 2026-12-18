@@ -228,10 +228,14 @@ impl Cfg {
 
     /// Defaults that follow the GPU the phone renders on; a value the user set wins. Dozen (WSL 2): two presents in
     /// flight, so backboardd encodes a frame while the last one is on the GPU (Settings' scroll ~33 -> ~43 fps back to back;
-    /// docs/METAL.md, backpressure). mksimdevice passes it on to the phone (sim.env).
+    /// docs/METAL.md, backpressure); and a ready present published once the last publish is 13 ms old rather than at
+    /// the next 60 Hz slot (SIMFB_MIN_MS; docs/METAL.md, pacing). mksimdevice passes them on to the phone (sim.env).
     fn gpu_defaults(&mut self, g: &crate::gpu::HelperGpu) {
         if g.dozen() && !self.is_set("SIMFB_MAX_INFLIGHT") {
             self.set("SIMFB_MAX_INFLIGHT", "2");
+        }
+        if g.dozen() && !self.is_set("SIMFB_MIN_MS") {
+            self.set("SIMFB_MIN_MS", "13");
         }
     }
 
@@ -1399,6 +1403,23 @@ mod tests {
         }
         assert_eq!(after(Some("1"), g("Dozen", "Microsoft Direct3D12 (AMD Radeon RX 6750 XT)")), ("1".to_string(), None));
         assert_eq!(after(Some("3"), g("NVIDIA", "NVIDIA GeForce RTX 5090")), ("3".to_string(), None));
+    }
+
+    /// Dozen also gets SIMFB_MIN_MS=13 (publish pacing), other GPUs nothing (the 60 Hz grid), and a value the user set stays
+    #[test]
+    fn gpu_defaults_dozen_min_ms() {
+        let g = |driver: &str, name: &str| crate::gpu::HelperGpu { driver: driver.into(), name: name.into(), ..Default::default() };
+        let after = |user: Option<&str>, g: crate::gpu::HelperGpu| {
+            let mut c = Cfg { all: HashMap::new(), env: BTreeMap::new() };
+            if let Some(v) = user {
+                c.all.insert("SIMFB_MIN_MS".into(), v.into());
+            }
+            c.gpu_defaults(&g);
+            (c.var("SIMFB_MIN_MS"), c.env.get("SIMFB_MIN_MS").cloned())
+        };
+        assert_eq!(after(None, g("Dozen Mesa 26.2.5", "Microsoft Direct3D12 (NVIDIA GeForce RTX 5070 Ti Laptop GPU)")), ("13".to_string(), Some("13".to_string())));
+        assert_eq!(after(None, g("NVIDIA 580.95", "NVIDIA GeForce RTX 5090")), (String::new(), None));
+        assert_eq!(after(Some("0"), g("Dozen", "Microsoft Direct3D12 (Intel(R) Arc(TM) Graphics)")), ("0".to_string(), None));
     }
 
     #[test]

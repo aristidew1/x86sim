@@ -28,7 +28,12 @@ anyway).
   `gpu_defaults`, from mtlvk's `.gpu` record) and the user set none.
 - **Pacing.** A present whose GPU work is done is published at the next refresh slot after the previous publish
   (`SIMFB_HZ`, default 60; 0 publishes at once); a newer ready present replaces one still waiting (counted as
-  superseded).
+  superseded). With `SIMFB_MIN_MS` > 0 a ready present waits only until the previous publish is that old, not for the
+  next slot: on the grid, a present that missed its slot by a little waited almost a whole period and was often
+  superseded. The boot sets 13 on Dozen (`gpu_defaults`, as `SIMFB_MAX_INFLIGHT`); elsewhere the default is 0, the grid.
+- **Copy.** A published frame is copied into the ring on `SIMFB_COPY_THREADS` threads (default 4; 1: one memcpy) when
+  it is 4 MB or more, under a read-only `IOSurfaceLock` unless `SIMFB_SURFACE_LOCK=0`. A present is copied only once
+  its GPU work is done, so the lock finds nothing to wait for; it costs its round trip to iosurfaced.
 
 ## Frame ring
 

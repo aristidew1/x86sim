@@ -655,11 +655,37 @@ static bool lazy_hold(struct disp* D, SFBSwapchainRef sc, IOSurfaceRef s, uint64
 	return true;
 }
 
+// x86Sim: a frame's copy into the ring on SIMFB_COPY_THREADS threads (default 4; 1: one memcpy), for frames of 4 MB
+// or more: a 3x iPhone's 12.7 MB took ~2.6 ms on the dump queue alone, every frame.
+static long copy_threads = -1;
+static void copy_frame(char* dst, const char* src, size_t n) {
+	if (copy_threads < 0) {
+		const char* v = getenv("SIMFB_COPY_THREADS");
+		copy_threads = v ? atol(v) : 4;
+		if (copy_threads < 1) copy_threads = 1;
+		if (copy_threads > 16) copy_threads = 16;
+	}
+	if (copy_threads == 1 || n < (4u << 20)) { memcpy(dst, src, n); return; }
+	size_t part = ((n / (size_t)copy_threads) + 4095) & ~(size_t)4095;
+	dispatch_apply((size_t)copy_threads, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t i) {
+		size_t at = i * part;
+		if (at < n) memcpy(dst + at, src + at, at + part <= n ? part : n - at);
+	});
+}
+// x86Sim: SIMFB_SURFACE_LOCK=0 (default 1) copies a present's surface without IOSurfaceLock. A present is copied only once the GPU
+// work it waits for is done (present_fire_ready_locked), so the lock's wait for pending GPU work (#309) finds none;
+// what it still costs is its round trip to iosurfaced.
+static int surface_lock = -1;
+static void slock(IOSurfaceRef s, bool lock) {
+	if (surface_lock < 0) { const char* v = getenv("SIMFB_SURFACE_LOCK"); surface_lock = v ? atol(v) != 0 : 1; }
+	if (!surface_lock) return;
+	if (lock) IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL); else IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+}
 static void dump(SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns) {   // on dump_q
 	struct disp* D = sc->d ?: &disps[0];
 	if (lazy_hold(D, sc, s, submit_ns)) return;
 	uint64_t t0 = now_ns();
-	IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL);
+	slock(s, true);
 	uint32_t w = (uint32_t)IOSurfaceGetWidth(s), h = (uint32_t)IOSurfaceGetHeight(s), stride = (uint32_t)IOSurfaceGetBytesPerRow(s);
 	uint64_t seq = ++sc->seq;
 	ring_open(D, stride, h);
@@ -671,7 +697,7 @@ static void dump(SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns) {   // 
 	struct ring_slot* cur = ring && ring->seq ? &ring->slots[atomic_load_explicit(&ring->latest, memory_order_relaxed)] : NULL;
 	if (cur && cur->width == w && cur->height == h && cur->stride == stride && (size_t)stride * h <= ring_slot_bytes &&
 	    same_frame((char*)ring + RING_HDR + (size_t)(cur - ring->slots) * ring_slot_bytes, IOSurfaceGetBaseAddress(s), stride, h)) {
-		IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+		slock(s, false);
 		if (now_ns() - D->ring_pub_ns >= 1000000000ull) {
 			D->ring_pub_ns = now_ns();
 			cur->time_ns = wall_ns();
@@ -687,7 +713,7 @@ static void dump(SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns) {   // 
 		struct ring_slot* rs = &ring->slots[slot];
 		atomic_store_explicit(&rs->seq, 0, memory_order_relaxed);
 		atomic_thread_fence(memory_order_release);
-		memcpy((char*)ring + RING_HDR + slot * ring_slot_bytes, IOSurfaceGetBaseAddress(s), (size_t)stride * h);
+		copy_frame((char*)ring + RING_HDR + slot * ring_slot_bytes, IOSurfaceGetBaseAddress(s), (size_t)stride * h);
 		rs->time_ns = wall_ns(); rs->width = w; rs->height = h; rs->stride = stride;
 		{ uint64_t age = submit_ns ? (now_ns() - submit_ns) / 1000 : 0; rs->age_us = age > 0xffffffffu ? 0xffffffffu : (uint32_t)age; }
 		ring->width = w; ring->height = h; ring->stride = stride;
@@ -696,7 +722,7 @@ static void dump(SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns) {   // 
 		atomic_store_explicit(&ring->latest, slot, memory_order_release);
 		atomic_store_explicit(&ring->seq, D->ring_frames, memory_order_release);
 		ring_woke(ring_wake((void*)&ring->seq));
-		IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+		slock(s, false);
 		// the file (display 1 only): at most every 2 s, from the ring; the timer writes a newer last frame later
 		if (D == &disps[0] && now_ns() - file_last_ns >= 2000000000ull) file_from_ring();
 		if (D == &disps[0] && !file_timer) {
@@ -707,7 +733,7 @@ static void dump(SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns) {   // 
 		}
 	} else {   // no ring: every frame to the file, as before (display 1)
 		if (D == &disps[0]) file_write(IOSurfaceGetBaseAddress(s), w, h, stride, seq);
-		IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+		slock(s, false);
 	}
 	uint64_t dt = now_ns() - t0;
 	if (ring) {
@@ -748,7 +774,11 @@ static bool gpu_done_upto(uint64_t target) {
 // spaced. A present whose GPU work is done now waits for the next refresh slot after the previous publish (a display
 // shows a frame at vsync); a newer ready present replaces one still waiting (counted as superseded). Frames that come
 // slower than the refresh are published at once. SIMFB_HZ (default 60) sets the rate, 0 publishes immediately.
+// SIMFB_MIN_MS > 0: a ready present waits only until the last publish is that old, not for the next slot of the grid:
+// on the grid, a present that missed its slot by a little waited almost a whole period. 0 (default): the grid; the
+// boot sets 13 on Dozen (boot/mod.rs gpu_defaults).
 static uint64_t vs_period_ns;
+static uint64_t vs_min_ns;
 static void vsync_fire(struct disp* D) {   // on dump_q
 	pthread_mutex_lock(&gpu_lock);
 	IOSurfaceRef s = D->vs_s; SFBSwapchainRef sc = D->vs_sc; uint64_t t0ns = D->vs_t0ns;
@@ -756,7 +786,7 @@ static void vsync_fire(struct disp* D) {   // on dump_q
 	uint64_t now = now_ns();
 	// keep the slot grid while frames keep coming; start a new one after a pause
 	D->vs_last_ns = (now - D->vs_last_ns < 2 * vs_period_ns) ? D->vs_last_ns + vs_period_ns : now;
-	if (D->vs_last_ns > now) D->vs_last_ns = now;
+	if (D->vs_last_ns > now || vs_min_ns) D->vs_last_ns = now;
 	pthread_mutex_unlock(&gpu_lock);
 	if (s) { dump(sc, s, t0ns); CFRelease(s); CFRelease(sc); }
 }
@@ -774,13 +804,16 @@ static void present_fire_locked(struct disp* D, size_t i) {   // gpu_lock held: 
 		const char* hz = getenv("SIMFB_HZ");
 		double f = hz ? atof(hz) : 60;
 		vs_period_ns = f > 0 ? (uint64_t)(1e9 / f) : 1;
+		const char* mn = getenv("SIMFB_MIN_MS");
+		double m = mn ? atof(mn) : 0;
+		vs_min_ns = m > 0 ? (uint64_t)(m * 1e6) : 0;
 	}
 	if (vs_period_ns <= 1) { dispatch_async(dump_q, ^{ dump(sc, s, t0ns); CFRelease(s); CFRelease(sc); }); return; }
 	if (D->vs_s) { CFRelease(D->vs_s); CFRelease(D->vs_sc); D->st_superseded++; }
 	D->vs_s = s; D->vs_sc = sc; D->vs_t0ns = t0ns;
 	if (!D->vs_armed) {
 		D->vs_armed = true;
-		uint64_t now = now_ns(), next = D->vs_last_ns + vs_period_ns;
+		uint64_t now = now_ns(), next = D->vs_last_ns + (vs_min_ns ? vs_min_ns : vs_period_ns);
 		if (next <= now) dispatch_async(dump_q, ^{ vsync_fire(D); });
 		else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(next - now)), dump_q, ^{ vsync_fire(D); });
 	}

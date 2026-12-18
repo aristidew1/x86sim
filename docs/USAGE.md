@@ -506,7 +506,9 @@ x86Sim runs on Windows inside WSL 2, as on any other Linux. Two things differ:
   an Intel Meteor Lake laptop (2026-12-16) Settings scrolled at about 24 frames a second on Dozen against 13 on the
   CPU, and warm boots took 32 s against 40 s (the first boot on Dozen is slower, about 2 minutes).
   On Dozen two frames are in flight by default (`SIMFB_MAX_INFLIGHT=2`): about 43 frames a second against 33 with
-  one, measured back to back; set `SIMFB_MAX_INFLIGHT=1` for one ([METAL.md](METAL.md), backpressure).
+  one, measured back to back; set `SIMFB_MAX_INFLIGHT=1` for one ([METAL.md](METAL.md), backpressure). A finished
+  frame is shown once the last one is 13 ms old (`SIMFB_MIN_MS=13`), not at the next 60 Hz slot; `SIMFB_MIN_MS=0` keeps
+  the grid ([protocols/SIMFB.md](protocols/SIMFB.md), pacing).
 
 ## NixOS and containers
 
