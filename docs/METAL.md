@@ -135,6 +135,9 @@ More mtlvk diagnostics (all in mtlvk's environment, i.e. the launcher's; off whe
 - `MTLVK_MIRROR_CHANGED=0`: a mirror is copied back whole after a command buffer, not only the chunks the GPU changed.
 - `MTLVK_MIRROR_THREADS=<n>` (default 4): a mirror of 2 MB or more is copied back on this many threads (a full iPhone
   screen, 12.7 MB: 3.5 -> 1.9 ms a frame on Dozen); 1 copies on the completion thread alone.
+- `MTLVK_FINISH_THREADS=<n>` (default 2): a new render or compute pipeline state's pipelines are made on this many
+  threads right after its creation (the runtime's `finish_pipeline`), not by the first draw or dispatch that uses it,
+  inside a command buffer's encode; 0 leaves them to that first use.
 - `MTLVK_OCCLUSION_HACK` (test, visionOS): pipelines whose fragment function is none, `fsOcclusion` or
   `fragmentShaderClearAll` write no colour (RealityKit's fsOcclusion writes only a sample mask; Vulkan leaves the
   attachment undefined, NVIDIA showed black).

@@ -830,6 +830,50 @@ static VRAM_MIN_PIXELS: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| s
 /// x86Sim: MTLVK_MIRROR_ALL=1: every mirror is copied to the GPU before each command buffer and back after it, not
 /// only those it reaches (the behaviour before `touched`; for an app that reaches buffers in ways mtlvk cannot see).
 static MIRROR_ALL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("MTLVK_MIRROR_ALL").is_ok_and(|v| v != "0"));
+/// x86Sim: each new render or compute pipeline state's main `VkPipeline`s are made on a finisher thread right after
+/// the state's creation (the runtime's `finish_pipeline`, which it leaves to its consumer), as Metal compiles a state
+/// when it is made. Without it, the first draw or dispatch that uses a state makes its pipeline on the encoding
+/// thread, inside a command buffer's encode. A draw that comes before the finisher is done waits for that make
+/// instead of starting its own. MTLVK_FINISH_THREADS: the finisher threads (default 2; 0: off, the first use makes
+/// the pipeline as before).
+enum Finish {
+    Render(RenderPipelineState),
+    Compute(ComputePipelineState),
+}
+static FINISHER: std::sync::LazyLock<Option<Mutex<std::sync::mpsc::Sender<Finish>>>> = std::sync::LazyLock::new(|| {
+    let n = std::env::var("MTLVK_FINISH_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2);
+    if n == 0 {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<Finish>();
+    let rx = Arc::new(Mutex::new(rx));
+    for i in 0..n {
+        let rx = rx.clone();
+        let spawned = std::thread::Builder::new().name(format!("mtlvk-finish{i}")).spawn(move || loop {
+            let job = match rx.lock().unwrap().recv() {
+                Ok(job) => job,
+                Err(_) => return,
+            };
+            let r = match &job {
+                Finish::Render(s) => s.finish_pipeline(),
+                Finish::Compute(s) => s.finish_pipeline(),
+            };
+            if let Err(e) = r {
+                eprintln!("mtlvk: finish_pipeline: {e}");
+            }
+        });
+        if let Err(e) = spawned {
+            eprintln!("mtlvk: no finisher thread ({e}): pipelines are made at their first use");
+            return None;
+        }
+    }
+    Some(Mutex::new(tx))
+});
+fn finish_later(job: Finish) {
+    if let Some(tx) = FINISHER.as_ref() {
+        let _ = tx.lock().unwrap().send(job);
+    }
+}
 
 /// x86Sim: MTLVK_MIRROR_CHANGED=0: a mirror is copied back to its host pages whole after a command buffer, not only
 /// the chunks the GPU changed (`Mirror::to_host`).
@@ -1506,6 +1550,7 @@ impl State {
         if self.log {
             eprintln!("mtlvk: compute pipeline {id:#x}: width {} max {} static tg {} ({:.1} ms)", r.0, r.1, r.2, t0.elapsed().as_secs_f64() * 1e3);
         }
+        finish_later(Finish::Compute(p.clone()));
         self.objs.insert(id, Obj::Pso(p));
         Ok(r)
     }
@@ -1873,6 +1918,7 @@ impl State {
                 if fetch { " framebuffer fetch" } else { "" }
             );
         }
+        finish_later(Finish::Render(p.clone()));
         self.objs.insert(id, Obj::Rps(p));
         Ok(())
     }
